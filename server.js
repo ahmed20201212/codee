@@ -8,7 +8,7 @@ const API_KEY = process.env.API_KEY || 'CHANGE_ME_SECRET_KEY';
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// السماح بطلبات المتصفح وصفحة الاختبار HTML (CORS)
+// دعم CORS بالكامل مع المتصفح وصفحة الاختبار HTML
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -19,7 +19,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// تخزين مؤقت للأكواد في الذاكرة (يتصفّر عند إعادة تشغيل السيرفر)
+// تخزين مؤقت للأكواد في الذاكرة
 const otpStore = new Map();
 
 function normalizePhone(rawPhone) {
@@ -27,7 +27,6 @@ function normalizePhone(rawPhone) {
   if (cleaned.startsWith('00')) {
     cleaned = '+' + cleaned.slice(2);
   }
-  // تحويل أرقام مصر المحلية (مثل 010xxxxxxxx) إلى +2010xxxxxxxx
   if (/^01[0125]\d{8}$/.test(cleaned)) {
     cleaned = '+2' + cleaned;
   }
@@ -38,16 +37,14 @@ function normalizePhone(rawPhone) {
 async function sendMessageFromServerNumber(phone, code) {
   const messageText = `كود التحقق الخاص بك هو: ${code}`;
 
-  // اربط هنا بوابة الإرسال التي ترسل من رقم السيرفر إلى (phone)
-  // مثال: await sendViaProvider({ to: phone, text: messageText });
-
+  // مكان ربط بوابة الإرسال الفعلي من رقم السيرفر
   console.log(`[OUTBOUND] From Server Number -> To: ${phone} | Code: ${code} | Msg: ${messageText}`);
   return { sent: true };
 }
 
 // فحص حالة السيرفر
 app.get('/', (req, res) => {
-  res.json({
+  res.status(200).json({
     ok: true,
     service: 'albarka-otp-server',
     status: 'running',
@@ -76,7 +73,7 @@ app.post('/send-otp', async (req, res) => {
     }
 
     const code = crypto.randomInt(100000, 999999).toString();
-    const expiresAt = Date.now() + 5 * 60 * 1000; // 5 دقائق
+    const expiresAt = Date.now() + 5 * 60 * 1000;
 
     otpStore.set(cleanPhone, {
       code,
@@ -96,7 +93,7 @@ app.post('/send-otp', async (req, res) => {
     console.error('[SEND-OTP ERROR]', err);
     return res.status(500).json({
       ok: false,
-      error: 'حدث خطأ داخلي في السيرفر'
+      error: err.message || 'حدث خطأ داخلي في السيرفر'
     });
   }
 });
@@ -130,7 +127,7 @@ app.post('/verify-otp', (req, res) => {
       return res.status(400).json({
         ok: false,
         verified: false,
-        error: 'انتهت صلاحية الكود، اطلب كوداً جديداً'
+        error: 'انتهت صلاحية الكود'
       });
     }
 
@@ -139,7 +136,7 @@ app.post('/verify-otp', (req, res) => {
       return res.status(429).json({
         ok: false,
         verified: false,
-        error: 'تم تجاوز الحد الأقصى للمحاولات'
+        error: 'تم تجاوز عدد المحاولات المسموحة'
       });
     }
 
@@ -164,11 +161,27 @@ app.post('/verify-otp', (req, res) => {
     return res.status(500).json({
       ok: false,
       verified: false,
-      error: 'حدث خطأ أثناء التحقق'
+      error: err.message || 'حدث خطأ أثناء التحقق'
     });
   }
 });
 
-app.listen(PORT, () => {
+// معالج أي مسار غير موجود أو خطأ غير متوقع كـ JSON واضح
+app.use((req, res) => {
+  res.status(404).json({
+    ok: false,
+    error: `المسار غير موجود: ${req.method} ${req.originalUrl}`
+  });
+});
+
+app.use((err, req, res, next) => {
+  console.error('[UNHANDLED ERROR]', err);
+  res.status(500).json({
+    ok: false,
+    error: err.message || 'خطأ غير متوقع في السيرفر'
+  });
+});
+
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
 });
