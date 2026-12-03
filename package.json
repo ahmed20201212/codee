@@ -1,0 +1,13 @@
+{
+  "name": "albarka-sender-server",
+  "version": "1.0.0",
+  "description": "Backend endpoint for receiving phone numbers from Sketchware app",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.21.1"
+  }
+}
