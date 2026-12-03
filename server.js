@@ -3,27 +3,68 @@ const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT) || 3000;
 const API_KEY = process.env.API_KEY || 'CHANGE_ME_SECRET_KEY';
+const SENDER_PHONE = '+201229725736';
+const GATEWAY_URL = (process.env.GATEWAY_URL || '').trim();
+const GATEWAY_TOKEN = (process.env.GATEWAY_TOKEN || '').trim();
 
 const otpStore = new Map();
 
 function normalizePhone(rawPhone) {
   let cleaned = String(rawPhone || '').replace(/[^\d+]/g, '').trim();
-  if (cleaned.startsWith('00')) {
+
+  // لو بدأ بـ 0020 أو +0020 نحوله إلى +20
+  if (cleaned.startsWith('+00')) {
+    cleaned = '+' + cleaned.slice(3);
+  } else if (cleaned.startsWith('00')) {
     cleaned = '+' + cleaned.slice(2);
   }
+
+  // لو رقم مصري يبدأ بـ 01 (11 رقم) نحوله إلى +201...
   if (/^01[0125]\d{8}$/.test(cleaned)) {
     cleaned = '+2' + cleaned;
   }
+
+  // لو بدأ بـ 201 (12 رقم بدون +) نضيف +
+  if (/^201[0125]\d{8}$/.test(cleaned)) {
+    cleaned = '+' + cleaned;
+  }
+
   return cleaned;
 }
 
-const WHATSAPP_TARGET_PHONE = normalizePhone(process.env.WHATSAPP_TARGET_PHONE || '');
+async function sendCodeViaGateway(targetPhone, code) {
+  if (!GATEWAY_URL) {
+    throw new Error('لم يتم ضبط GATEWAY_URL في Railway');
+  }
 
-function buildWhatsAppUrl(targetPhone, code) {
-  const digitsOnly = String(targetPhone || '').replace(/\D/g, '');
-  if (!digitsOnly) return null;
-  const text = encodeURIComponent(`كود التحقق الخاص بك هو: ${code}`);
-  return `https://wa.me/${digitsOnly}?text=${text}`;
+  const message = `كود التحقق الخاص بك هو: ${code}`;
+  const headers = {
+    'Content-Type': 'application/json',
+    'Bypass-Tunnel-Reminder': 'true'
+  };
+
+  if (GATEWAY_TOKEN) {
+    headers['Authorization'] = `Bearer ${GATEWAY_TOKEN}`;
+  }
+
+  const response = await fetch(GATEWAY_URL, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      senderPhone: SENDER_PHONE,
+      to: targetPhone,
+      code,
+      message
+    }),
+    signal: AbortSignal.timeout(15000)
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(`فشل الإرسال من البوابة (${response.status}): ${errText.slice(0, 150)}`);
+  }
+
+  return await response.json().catch(() => ({ ok: true }));
 }
 
 function sendJson(res, statusCode, payload) {
@@ -43,9 +84,7 @@ function readBody(req) {
     let raw = '';
     req.on('data', (chunk) => {
       raw += chunk.toString('utf8');
-      if (raw.length > 1e6) {
-        reject(new Error('Payload too large'));
-      }
+      if (raw.length > 1e6) reject(new Error('Payload too large'));
     });
     req.on('end', () => {
       if (!raw.trim()) return resolve({});
@@ -78,8 +117,9 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       service: 'albarka-otp-server',
-      status: 'running',
-      timestamp: new Date().toISOString()
+      senderPhone: SENDER_PHONE,
+      gatewayConfigured: Boolean(GATEWAY_URL),
+      status: 'running'
     });
   }
 
@@ -88,47 +128,39 @@ const server = http.createServer(async (req, res) => {
       const { phone, api_key } = await readBody(req);
 
       if (!api_key || api_key !== API_KEY) {
-        return sendJson(res, 401, {
-          ok: false,
-          error: 'مفتاح API_KEY غير صحيح'
-        });
+        return sendJson(res, 401, { ok: false, error: 'مفتاح API_KEY غير صحيح' });
       }
 
       const cleanPhone = normalizePhone(phone);
-      if (!cleanPhone.startsWith('+') || cleanPhone.length < 10) {
+      if (!/^\+201[0125]\d{8}$/.test(cleanPhone) && (!cleanPhone.startsWith('+') || cleanPhone.length < 10)) {
         return sendJson(res, 400, {
           ok: false,
-          error: 'أدخل رقماً صحيحاً مثل +201022927235 أو 01022927235'
+          error: 'أدخل رقماً صحيحاً مثل 01022927235 أو +201022927235'
         });
       }
 
       const code = crypto.randomInt(100000, 999999).toString();
       const expiresAt = Date.now() + 5 * 60 * 1000;
 
-      otpStore.set(cleanPhone, {
-        code,
-        expiresAt,
-        attempts: 0
-      });
+      otpStore.set(cleanPhone, { code, expiresAt, attempts: 0 });
 
-      console.log(`[OUTBOUND] From Server Number -> To: ${cleanPhone} | Code: ${code}`);
-
-      const targetForWhatsApp = WHATSAPP_TARGET_PHONE || cleanPhone;
-      const whatsappUrl = buildWhatsAppUrl(targetForWhatsApp, code);
+      try {
+        await sendCodeViaGateway(cleanPhone, code);
+      } catch (sendErr) {
+        otpStore.delete(cleanPhone);
+        throw sendErr;
+      }
 
       return sendJson(res, 200, {
         ok: true,
         phone: cleanPhone,
+        senderPhone: SENDER_PHONE,
         expiresInSeconds: 300,
-        whatsappUrl,
-        message: 'تم توليد الكود وتجهيز رابط واتساب بنجاح'
+        message: 'تم إرسال كود التحقق تلقائياً عبر واتساب'
       });
     } catch (err) {
       console.error('[SEND-OTP ERROR]', err);
-      return sendJson(res, 500, {
-        ok: false,
-        error: err.message || 'خطأ داخلي في السيرفر'
-      });
+      return sendJson(res, 500, { ok: false, error: err.message || 'خطأ أثناء الإرسال' });
     }
   }
 
@@ -137,10 +169,7 @@ const server = http.createServer(async (req, res) => {
       const { phone, code, api_key } = await readBody(req);
 
       if (!api_key || api_key !== API_KEY) {
-        return sendJson(res, 401, {
-          ok: false,
-          error: 'مفتاح API_KEY غير صحيح'
-        });
+        return sendJson(res, 401, { ok: false, error: 'مفتاح API_KEY غير صحيح' });
       }
 
       const cleanPhone = normalizePhone(phone);
@@ -148,38 +177,22 @@ const server = http.createServer(async (req, res) => {
       const record = otpStore.get(cleanPhone);
 
       if (!record) {
-        return sendJson(res, 400, {
-          ok: false,
-          verified: false,
-          error: 'لا يوجد كود نشط لهذا الرقم'
-        });
+        return sendJson(res, 400, { ok: false, verified: false, error: 'لا يوجد كود نشط لهذا الرقم' });
       }
 
       if (Date.now() > record.expiresAt) {
         otpStore.delete(cleanPhone);
-        return sendJson(res, 400, {
-          ok: false,
-          verified: false,
-          error: 'انتهت صلاحية الكود'
-        });
+        return sendJson(res, 400, { ok: false, verified: false, error: 'انتهت صلاحية الكود' });
       }
 
       if (record.attempts >= 5) {
         otpStore.delete(cleanPhone);
-        return sendJson(res, 429, {
-          ok: false,
-          verified: false,
-          error: 'تم تجاوز الحد الأقصى للمحاولات'
-        });
+        return sendJson(res, 429, { ok: false, verified: false, error: 'تم تجاوز الحد الأقصى للمحاولات' });
       }
 
       if (inputCode !== record.code) {
         record.attempts += 1;
-        return sendJson(res, 400, {
-          ok: false,
-          verified: false,
-          error: 'الكود غير صحيح'
-        });
+        return sendJson(res, 400, { ok: false, verified: false, error: 'الكود غير صحيح' });
       }
 
       otpStore.delete(cleanPhone);
@@ -191,18 +204,11 @@ const server = http.createServer(async (req, res) => {
       });
     } catch (err) {
       console.error('[VERIFY-OTP ERROR]', err);
-      return sendJson(res, 500, {
-        ok: false,
-        verified: false,
-        error: err.message || 'خطأ أثناء التحقق'
-      });
+      return sendJson(res, 500, { ok: false, verified: false, error: err.message || 'خطأ أثناء التحقق' });
     }
   }
 
-  return sendJson(res, 404, {
-    ok: false,
-    error: `المسار غير موجود: ${req.method} ${urlPath}`
-  });
+  return sendJson(res, 404, { ok: false, error: `المسار غير موجود: ${req.method} ${urlPath}` });
 });
 
 server.listen(PORT, '0.0.0.0', () => {
